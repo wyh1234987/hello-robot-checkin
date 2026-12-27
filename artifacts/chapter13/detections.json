@@ -1,0 +1,26 @@
+[
+  {
+    "color": "red",
+    "confidence": 0.269,
+    "world_xy": [
+      -3.121,
+      0.281
+    ]
+  },
+  {
+    "color": "blue",
+    "confidence": 0.294,
+    "world_xy": [
+      0.37,
+      -3.527
+    ]
+  },
+  {
+    "color": "yellow",
+    "confidence": 0.115,
+    "world_xy": [
+      -0.274,
+      -1.863
+    ]
+  }
+]

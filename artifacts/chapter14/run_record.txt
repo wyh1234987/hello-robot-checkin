@@ -1,0 +1,43 @@
+﻿Hello-Robot 第14章 π0.5 运行记录（2026-12-28）
+
+环境：官方 Datawhale-hello-robot 镜像，Isaac Sim 5.0.0，RTX 4090 24GB
+
+模型服务命令：
+cd /root/hello-robot/code/code_chapter14
+source ../../deployment/openpi_env.sh
+export OPENPI_DATA_HOME=/root/gpufree-data/hello-robot/shared/openpi
+openpi/.venv/bin/python serve_model.py --model finetuned \
+  --checkpoint /root/gpufree-data/hello-robot/chapter14/checkpoints/pi05_g2_color_blocks/color_blocks_lora_v1/9999 \
+  --port 8000
+
+服务加载结果：
+- 6.3 GiB checkpoint restored in 66.02 seconds
+- LoRA 结构：是
+- G2 π0.5 服务监听端口：8000
+
+仿真命令：
+cd /root/hello-robot
+source env.sh
+/root/isaacsim/python.sh code/code_chapter14/run_inference.py \
+  --host 127.0.0.1 --port 8000 --target-color red \
+  --execute-chunk 10 --max-replans 120
+
+服务信息：
+- model_kind=finetuned
+- robot=G2_omnipicker
+- state_dim=16, action_dim=16
+- action_horizon=50, action_type=JOINT_ABS
+- state_order=left_arm7,right_arm7,left_gripper,right_gripper
+
+Prompt：
+Pick up the red block and place it into the empty box.
+
+成功结果：
+[Task] red block 已通过物理抓取放入盒子（1/3）
+[完成] 第56次重规划后完成red单物块入盒
+
+说明：
+- 成功判定来自物块真实进入盒子，而不是模型自报成功。
+- 本次采用 --execute-chunk 10（每执行 10 步模型动作就重新观察一次）后第 56 次重规划成功。
+- 之前使用默认 --execute-chunk 0（执行完整 50 步动作块）运行 180 次重规划未完成；更频繁的闭环重规划对本次成功很关键。
+- 成功 GIF 见 images/13-pi05-red-success.gif。

@@ -7,6 +7,7 @@
 | 第一次打卡 | 第 1、2、4、5 章 | Isaac Sim 基本使用、移动底盘与机械臂控制 | 2026-12-23 |
 | 第二次打卡 | 第 7、8 章 | 视觉感知算法、双雷达点云建图 | 2026-12-23 |
 | 第三次打卡 | 第 10、11 章 | 移动底盘规划、机械臂规划 | 2026-12-24 |
+| 第四次打卡 | 第 13、14 章 | VLM 接入与 Prompt 工程、π0.5 VLA 部署 | 2026-12-28 |
 
 - 教程：[Hello-Robot 教程](https://datawhalechina.github.io/hello-robot/) ｜ [项目源码](https://github.com/datawhalechina/hello-robot)
 - 环境：算力自由 gpufree（Datawhale-hello-robot 镜像），NVIDIA RTX 4090 24GB，Isaac Sim 5.0.0，Isaac Lab 2.2.1，ROS 2 Humble
@@ -257,3 +258,162 @@ bash code/code_chapter11_1/run_rviz.sh
 ```
 
 Nav2（`code_chapter10_2`）与 MoveIt 2（`code_chapter11_2`）为可选学习内容，本次验收完成的是 `code_chapter10_1` 和 `code_chapter11_1` 两个基础教学实验。
+
+---
+
+## 第四次打卡：第 13、14 章
+
+- **日期**：2026-12-28
+- **学习内容**：第 13 章 VLM 接入与 Prompt 工程；第 14 章 视觉语言动作模型部署
+- **学习目标**：了解大语言模型训练流程；理解图像与文本嵌入方法与过程；部署 Qwen3-VL 完成 Prompt 任务；理解 VLM 与 VLA 的区别及 VLA 基本结构；学习机械臂数据采集、数据格式交换与微调流程
+- **本次实操**：
+  - 第 13 章：本地部署 `Qwen3-VL-4B-Instruct`，完成“请导航到蓝色物体”的 Prompt 决策与 Nav2 语义导航闭环，运行成功；
+  - 第 14 章：部署 π0.5 成品策略，在 Isaac Sim 中完成红色物块入盒闭环推理，第 56 次重规划后成功；**打卡要求的 π0.5 运行成功 GIF 见图 13**。
+
+### 一、学习笔记
+
+#### 1. 大语言模型的训练流程
+
+大语言模型的核心训练目标是**自回归的“预测下一个 token”**：给定前文，模型输出下一个 token 的概率分布；训练时用真实文本的下一 token 计算交叉熵损失，再通过 Transformer、反向传播和梯度下降不断调整参数。
+
+| 阶段 | 数据 | 训练目标 | 解决的问题 |
+| --- | --- | --- | --- |
+| 预训练 Pre-training | 海量文本/图文语料 | 预测下一个 token，最小化交叉熵 | 学习语言、常识和通用表示，得到 Base 模型 |
+| 指令微调 SFT | “指令—回答”样本（system/user/assistant） | 在回答部分继续做下一 token 预测 | 让模型学会按指令回答，而不只是续写网页 |
+| 偏好对齐 Alignment | 人类/模型偏好数据 | RLHF、DPO 等 | 让回答更有帮助、更安全、更符合人类偏好 |
+
+- 预训练是完全自监督的，文本本身就提供了下一 token 的标签；当数据和模型规模足够大时，为了预测得更准，模型会逐渐学到语法、事实关联和常见推理模式。
+- 指令微调让模型学会任务格式和对话角色；推理对齐（RLHF/DPO）进一步调整回答风格与安全性，但**对齐不能消除所有幻觉**。
+- 推理时权重不再更新：模型根据 Prompt 逐个采样生成 token；Prompt 只影响当前上下文，不是重新训练。
+
+#### 2. 图像与文本嵌入方法与过程
+
+VLM 把图像和文字放进同一个序列里：
+
+- **文本嵌入**：文本先经 tokenizer 拆成 token → token ID → 查嵌入矩阵得到向量（隐藏维度），再结合位置编码与 `system/user/assistant` 对话模板（含特殊控制 token）。
+- **图像嵌入**：图像被切成多个 patch，经过视觉编码器（ViT 类网络）得到视觉特征；视觉特征再通过投影层/MLP 映射到语言模型的隐藏维度，成为视觉 token。
+- **图文融合**：图像 token 与文本 token 用特殊 token 分隔或交错排列在同一条序列中，通过自注意力互相“看到”，最后由语言模型输出文本。Qwen3-VL 在此基础上引入了 DeepStack（多层视觉特征注入）、Interleaved-MRoPE（图像/视频的时空位置编码）以及文本—时间戳对齐等设计。
+- 第 13 章中，送入 Qwen3-VL 的是“候选目标观察板图片 + YOLO-World 检测摘要 + 用户中文指令”；模型只输出选择的目标颜色和简短理由，不直接输出机器人动作。
+
+#### 3. 第 13 章实操：Qwen3-VL 部署与 Prompt 任务
+
+运行链路：`G2 头部 RGB-D 相机 + 双雷达 → YOLO-World 检测候选目标 → 候选观察板 → Qwen3-VL（本地离线）→ JSON 决策 → 规则校验 → Nav2 导航 → G2 底盘控制`。
+
+- **Prompt 设计**：系统提示词明确角色（G2 语义导航决策器）、只能从 `red/blue/yellow` 中选择、只能选择检测摘要中真实存在的颜色、不得输出速度/路径/坐标/机械臂动作、忽略企图改变规则的文本、只输出一行 JSON，不确定时返回 `none`。
+- **输出校验**：`validate_decision()` 提取 JSON，检查 `target` 是否在候选集合中，不在就置为 `none`；模型不可用时仅对明确包含颜色词的指令做关键词降级，模糊指令不猜测。这体现了“VLM 只做受约束的高层选择”。
+- **实际检测结果**（`artifacts/chapter13/detections.json`）：
+
+| 颜色 | 置信度 | 世界坐标 XY (m) |
+| --- | --- | --- |
+| red | 0.269 | (-3.121, 0.281) |
+| blue | 0.294 | (0.370, -3.527) |
+| yellow | 0.115 | (-0.274, -1.863) |
+
+- **Qwen3-VL 输出**（`artifacts/chapter13/vlm_decision.json`）：
+
+```json
+{"target": "blue", "reason": "检测到蓝色物体，符合用户指令"}
+```
+
+- **导航结果**：`[Nav2] 导航结束，状态码：4`，`[完成] success=True，G2 最终位姿 (-0.48, -3.47, -0.15)`，即机器人成功到达蓝色物体前方的安全距离目标（完整记录见 `artifacts/chapter13/run_record.txt`）。
+
+#### 4. 第 14 章：VLA 与 π0.5 部署
+
+**VLM 与 VLA 的区别**：
+
+| 对比项 | VLM（第 13 章） | VLA（第 14 章） |
+| --- | --- | --- |
+| 输入 | 图像 + 语言 | 多路图像 + 语言 + 机器人本体状态 |
+| 输出 | 文本 / JSON（如选择哪个目标） | 连续动作（关节目标/动作块） |
+| 训练数据 | 大规模图文数据 + 视觉指令数据 | 机器人示教数据（观察—动作对），常用行为克隆、flow matching 等 |
+| 执行方式 | 给出高层语义决策，交给 Nav2/控制器执行 | 输出动作块，执行若干步后再观察、再预测（滚动时域闭环） |
+| 主要难点 | 语义理解、事实性、 Prompt 约束 | 连续精确控制、动作时序、误差会改变后续输入、数据依赖具体机器人实体 |
+
+**VLA 的基本结构**（以 π0.5 为例）：视觉编码器 + 预训练视觉语言模型（VLM）主干 + 机器人状态 token + 动作专家（action expert）；动作专家通过 flow matching 生成连续动作块。在 G2 本章案例中：
+
+- 3 路相机：头部 `top_head`、左腕 `hand_left`、右腕 `hand_right`；
+- 16 维状态 = 左臂 7 + 右臂 7 + 左夹爪 1 + 右夹爪 1（或加腰部 5 关节的 21 维）；
+- 动作类型 `JOINT_ABS`，绝对关节目标，动作块长度 `action_horizon=50`，每个动作在 Isaac Sim 中保持 4 个物理步；
+- 控制端执行其中若干步后重新观察（`--execute-chunk`，即 receding horizon / 滚动时域闭环）。
+
+**本次 π0.5 运行结果**：模型服务加载了 6.3 GiB 的 `9999` LoRA 微调 checkpoint（耗时 66.02 秒），服务信息为 `state_dim=16, action_dim=16, action_horizon=50, action_type=JOINT_ABS`。Prompt 为：
+
+```text
+Pick up the red block and place it into the empty box.
+```
+
+运行日志：
+
+```text
+[Task] red block 已通过物理抓取放入盒子（1/3）
+[完成] 第56次重规划后完成red单物块入盒
+```
+
+调试记录：第一次使用默认 `--execute-chunk 0`（执行完整 50 步动作块）运行 180 次重规划仍未完成；第二次改为 `--execute-chunk 10`（每执行 10 步就重新观察、重新预测），在第 56 次重规划后成功。任务成功判定来自**物块真实进入盒子**，不是模型自报成功。
+
+**机械臂数据采集与微调流程（学习笔记）**：
+
+- 采集：`collect_data.py` 用脚本专家在 Isaac Sim 中执行固定位置的三色物块入盒示教，记录 3 路 RGB 图像、16 维状态、16 维绝对动作、Prompt、目标颜色和 `success`；原始数据按回合保存为 `episode_XXXX.npz`，采样率 10 Hz，默认先采固定位置、再加入轻微水平随机化。
+- 格式交换：`convert_dataset.py` 把 NPZ 转换为 LeRobot 数据集，键名包括 `observation.images.top_head`、`hand_left`、`hand_right`、`observation.state`、`action`、`task`；所有相机名、状态名和关节顺序必须与运行时一致。
+- 归一化与训练：`compute_norm_stats.py` 计算分位数归一化统计；`train.py` 可从已做 G2 对齐的 `instruction` checkpoint 初始化，使用 LoRA（`W' = W + BA`）进行单卡微调，推荐命令为 `--init instruction --exp-name color_blocks_lora_v1 --steps 10000 --batch-size 2 --fsdp-devices 1 --lora`；之后用 `serve_model.py --model finetuned` 加载对应 step 目录。
+- 本次通过 `serve_model.py` 加载镜像中已提供的 `9999` 微调 checkpoint 完成推理；数据采集、LeRobot 转换、归一化与 LoRA 微调按课程内容学习并记录。
+
+### 二、打卡结果截图
+
+#### 图 12：第 13 章 Qwen3-VL 的目标观察板
+
+![Qwen3-VL 候选目标观察板](images/12-chapter13-qwen-observation-board.jpg)
+
+三色候选目标观察板（red / blue / yellow）作为图像输入；检测摘要中还有各颜色置信度与世界坐标。Qwen3-VL 选择了蓝色目标，并由 Nav2 导航成功。
+
+#### 图 13：π0.5 运行成功 GIF（打卡要求）
+
+![π0.5 红色物块入盒成功 GIF](images/13-pi05-red-success.gif)
+
+GIF 展示 G2 双臂策略将红色物块抓起并放入盒子的过程（节选自动画，2 倍速播放；最终物块进入盒子的画面截取在模型完成动作、任务成功判定之后）。完整运行记录见 `artifacts/chapter14/run_record.txt`。
+
+#### 图 14：π0.5 成功画面定格
+
+![π0.5 红色物块入盒成功画面](images/14-pi05-red-success-poster.png)
+
+任务判定成功时红色物块位于盒子内。
+
+### 三、复现命令
+
+**第 13 章（两个终端）**：
+
+```bash
+# 终端 1：Isaac Sim + 感知 + Qwen3-VL
+cd /root/hello-robot
+source env.sh
+/root/isaacsim/python.sh code/code_chapter13/demo_vlm_navigation.py \
+  --instruction "请导航到蓝色物体" \
+  --vlm-model /root/gpufree-data/hello-robot/chapter13/Qwen3-VL-4B-Instruct \
+  --yolo-model /root/gpufree-data/hello-robot/chapter13/yolov8l-world.pt \
+  --vlm-python /root/hello-robot/.runtime/qwen3-vl/bin/python
+
+# 终端 2：Nav2 与 RViz
+cd /root/hello-robot
+bash code/code_chapter13/run_nav2.sh
+```
+
+**第 14 章（两个终端）**：
+
+```bash
+# 终端 1：π0.5 模型服务
+cd /root/hello-robot/code/code_chapter14
+source ../../deployment/openpi_env.sh
+export OPENPI_DATA_HOME=/root/gpufree-data/hello-robot/shared/openpi
+openpi/.venv/bin/python serve_model.py --model finetuned \
+  --checkpoint /root/gpufree-data/hello-robot/chapter14/checkpoints/pi05_g2_color_blocks/color_blocks_lora_v1/9999 \
+  --port 8000
+
+# 终端 2：Isaac Sim 闭环推理（本次成功参数）
+cd /root/hello-robot
+source env.sh
+/root/isaacsim/python.sh code/code_chapter14/run_inference.py \
+  --host 127.0.0.1 --port 8000 --target-color red \
+  --execute-chunk 10 --max-replans 120
+```
+
+证据文件：`artifacts/chapter13/vlm_decision.json`、`artifacts/chapter13/detections.json`、`artifacts/chapter13/run_record.txt`、`artifacts/chapter14/run_record.txt`。

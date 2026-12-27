@@ -1,0 +1,5 @@
+{
+  "target": "blue",
+  "reason": "检测到蓝色物体，符合用户指令",
+  "raw_response": "{\"target\":\"blue\",\"reason\":\"检测到蓝色物体，符合用户指令\"}"
+}
