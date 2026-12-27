@@ -1,0 +1,4 @@
+﻿# 本地大文件/中间产物（打卡证据已放在 images/ 与 run_record.txt）
+*.mp4
+*.log
+artifacts/**/*.png
